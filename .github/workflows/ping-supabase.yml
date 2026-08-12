@@ -1,7 +1,11 @@
 name: Ping Supabase to Prevent Pausing
 on:
   schedule:
-    - cron: '0 9 * * 1,4'  # Runs Monday and Thursday at 9 AM UTC
+    # Twice daily (08:00 and 20:00 UTC). Supabase pauses Free projects without
+    # a few DB requests EACH day over a 7-day window, so a daily cadence is
+    # required — the old Mon/Thu-only schedule was too sparse and let it pause.
+    # Two runs give redundancy against GitHub silently skipping a scheduled run.
+    - cron: '0 8,20 * * *'
   workflow_dispatch:
 
 jobs:
@@ -13,16 +17,19 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
         run: |
-          node -e "
-          const https = require('https');
-          const url = new URL('/rest/v1/hot_list_entries?select=id&limit=1', process.env.SUPABASE_URL);
-          const req = https.get(url, {
-            headers: { 'apikey': process.env.SUPABASE_KEY }
-          }, res => {
-            console.log('Status:', res.statusCode);
-            res.resume();
-            res.on('end', () => console.log('Done'));
-          });
-          req.on('error', err => { console.error(err); process.exit(1); });
-          req.end();
-          "
+          set -euo pipefail
+          if [ -z "${SUPABASE_URL:-}" ] || [ -z "${SUPABASE_KEY:-}" ]; then
+            echo "::error::SUPABASE_URL or SUPABASE_KEY secret is not set on this repository."
+            exit 1
+          fi
+          code=$(curl -sS -o /tmp/body -w '%{http_code}' \
+            "${SUPABASE_URL}/rest/v1/hot_list_entries?select=id&limit=1" \
+            -H "apikey: ${SUPABASE_KEY}")
+          echo "HTTP $code"
+          cat /tmp/body || true
+          echo
+          if [ "$code" -lt 200 ] || [ "$code" -ge 300 ]; then
+            echo "::error::Supabase ping returned HTTP $code"
+            exit 1
+          fi
+          echo "Ping succeeded."
