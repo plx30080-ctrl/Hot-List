@@ -4,3 +4,9 @@ compatibility_date = "2024-01-01"
 
 # ANTHROPIC_API_KEY is stored as a secret (never in this file).
 # Set it with: wrangler secret put ANTHROPIC_API_KEY
+
+# Used to verify that callers are signed-in Hot List users.
+# The anon key is public (it's also in index.html); it is not a secret.
+[vars]
+SUPABASE_URL = "https://rpfoqfjtaijduflbgvtr.supabase.co"
+SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJwZm9xZmp0YWlqZHVmbGJndnRyIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzUzMzA1OTcsImV4cCI6MjA5MDkwNjU5N30.56syj7vnm8HpMF1hdk3ybEg6TDwJmhrZ9G2G3TUa8zE"

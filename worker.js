@@ -7,6 +7,9 @@
  *   3. wrangler secret put ANTHROPIC_API_KEY   (paste your key when prompted)
  *   4. wrangler deploy
  *
+ * Only signed-in Hot List users can call this worker: the browser sends its
+ * Supabase access token, which is checked against SUPABASE_URL (wrangler.toml).
+ *
  * The worker URL printed after deploy goes into index.html as WORKER_URL.
  */
 
@@ -23,7 +26,22 @@ export default {
     }
 
     if (request.method !== "POST") {
-      return new Response("Method not allowed", { status: 405 });
+      return json({ error: "Method not allowed" }, 405);
+    }
+
+    // Require a valid Supabase session so the API key can't be used by anyone
+    // who finds this URL.
+    const auth = request.headers.get("Authorization") || "";
+    if (!auth.startsWith("Bearer ")) {
+      return json({ error: "Please sign in." }, 401);
+    }
+    try {
+      const userRes = await fetch(`${env.SUPABASE_URL}/auth/v1/user`, {
+        headers: { Authorization: auth, apikey: env.SUPABASE_ANON_KEY },
+      });
+      if (!userRes.ok) return json({ error: "Your session has expired. Please sign in again." }, 401);
+    } catch {
+      return json({ error: "Could not verify your session." }, 502);
     }
 
     let body;
@@ -78,7 +96,7 @@ ${inputText}`;
     }
 
     const data = await anthropicRes.json();
-    const text = data.content?.[0]?.text || "";
+    const text = data.content?.find(b => b.type === "text")?.text || "";
     const clean = text.replace(/```json|```/g, "").trim();
 
     let parsed;
@@ -106,6 +124,6 @@ function corsHeaders(origin) {
   return {
     "Access-Control-Allow-Origin": origin,
     "Access-Control-Allow-Methods": "POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization",
   };
 }
