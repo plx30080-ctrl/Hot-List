@@ -36,35 +36,19 @@
       white:       "#FFFFFF",
     };
 
-    // ── Default settings data ──────────────────────────────────────────────
-    const DEFAULT_LOCATIONS = [
-      { id: "wichita",     label: "Wichita" },
-      { id: "kansas-city", label: "Kansas City" },
-      { id: "omaha",       label: "Omaha" },
-      { id: "iowa",        label: "Iowa" },
-      { id: "peoria",      label: "Peoria" },
-      { id: "st-louis",    label: "St. Louis" },
-    ];
-    const DEFAULT_INDUSTRIES = [{ id: "general", label: "General" }];
-
     // ── Supabase ───────────────────────────────────────────────────────────
     const SUPABASE_URL      = "https://rpfoqfjtaijduflbgvtr.supabase.co";
     const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJwZm9xZmp0YWlqZHVmbGJndnRyIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzUzMzA1OTcsImV4cCI6MjA5MDkwNjU5N30.56syj7vnm8HpMF1hdk3ybEg6TDwJmhrZ9G2G3TUa8zE";
     const db = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
-    // ── Local storage helpers (settings only) ─────────────────────────────
-    const load = (key, fallback) => {
-      try { const v = localStorage.getItem(key); return v ? JSON.parse(v) : fallback; }
-      catch { return fallback; }
-    };
-    const save = (key, val) => localStorage.setItem(key, JSON.stringify(val));
-
     // ── Claude API proxy ───────────────────────────────────────────────────
     const WORKER_URL = "https://employbridge-hotlist.plx30080.workers.dev";
     async function generateBullets(inputText) {
+      const { data: { session } } = await db.auth.getSession();
+      if (!session) throw new Error("Your session has expired. Please sign in again.");
       const res = await fetch(WORKER_URL, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "Authorization": `Bearer ${session.access_token}` },
         body: JSON.stringify({ inputText }),
       });
       if (!res.ok) {
@@ -79,9 +63,9 @@
       return {
         id:          row.candidate_id,
         candidateId: row.candidate_id,
-        title:       row.title,
-        payRate:     row.pay_rate,
-        shift:       row.shift,
+        title:       row.title    || "",
+        payRate:     row.pay_rate || "",
+        shift:       row.shift    || "",
         bullets:     row.bullets || [],
         location:    row.location,
         industry:    row.industry,
@@ -101,18 +85,25 @@
     }
 
     async function saveCandidate(candidateData, userId) {
-      // Upsert shared candidate record (updates all fields if candidate_id already exists)
-      const { error: upsertErr } = await db.from("candidates").upsert({
-        candidate_id: candidateData.candidateId,
-        title:        candidateData.title,
-        pay_rate:     candidateData.payRate  || "",
-        shift:        candidateData.shift    || "",
-        bullets:      candidateData.bullets,
-        location:     candidateData.location,
-        industry:     candidateData.industry,
-        created_by:   userId,
-      }, { onConflict: "candidate_id" });
-      if (upsertErr) throw upsertErr;
+      const fields = {
+        title:    candidateData.title,
+        pay_rate: candidateData.payRate || "",
+        shift:    candidateData.shift   || "",
+        bullets:  candidateData.bullets,
+        location: candidateData.location,
+        industry: candidateData.industry,
+      };
+      // Create the shared candidate record; if the ID already exists, update it
+      // instead (keeping the original created_by).
+      const { error: insertErr } = await db.from("candidates").insert({ candidate_id: candidateData.candidateId, created_by: userId, ...fields });
+      if (insertErr && insertErr.code !== "23505") throw insertErr;
+      if (insertErr) {
+        try { await updateCandidateInDB(candidateData.candidateId, candidateData); }
+        catch (e) {
+          if (e.code === "NOT_PERMITTED") throw new Error(`Candidate #${candidateData.candidateId} already exists in an area you aren't assigned to. Find them in Search and add them to your list instead.`);
+          throw e;
+        }
+      }
 
       // Add to user's hot list — ignore if already present
       const { error: entryErr } = await db.from("hot_list_entries").insert({
@@ -132,35 +123,109 @@
     }
 
     async function updateCandidateInDB(candidateId, updates) {
-      const { error } = await db.from("candidates").update({
+      const { data, error } = await db.from("candidates").update({
         title:    updates.title,
         pay_rate: updates.payRate,
         shift:    updates.shift,
         bullets:  updates.bullets,
         location: updates.location,
         industry: updates.industry,
-      }).eq("candidate_id", candidateId);
+      }).eq("candidate_id", candidateId).select("candidate_id");
       if (error) throw error;
+      if (!data || data.length === 0) {
+        const err = new Error(`You can only edit candidates in your assigned areas (candidate #${candidateId}).`);
+        err.code = "NOT_PERMITTED";
+        throw err;
+      }
     }
 
     async function searchCandidates({ keyword, location, industry }) {
-      let query = db.from("candidates").select("*");
-      if (location && location !== "all") query = query.eq("location", location);
-      if (industry && industry !== "all") query = query.eq("industry", industry);
-      query = query.order("created_at", { ascending: false }).limit(200);
-      const { data, error } = await query;
-      if (error) throw error;
-      let results = (data || []).map(r => rowToCandidate(r));
+      // Without a keyword, show the 200 newest. With one, scan the whole pool
+      // (bullets are matched client-side, so every row has to be checked).
+      const PAGE = 1000;
+      const rows = [];
+      for (let from = 0; ; from += PAGE) {
+        let query = db.from("candidates").select("*");
+        if (location && location !== "all") query = query.eq("location", location);
+        if (industry && industry !== "all") query = query.eq("industry", industry);
+        const to = keyword ? from + PAGE - 1 : 199;
+        const { data, error } = await query.order("created_at", { ascending: false }).range(from, to);
+        if (error) throw error;
+        rows.push(...(data || []));
+        if (!keyword || !data || data.length < PAGE) break;
+      }
+      let results = rows.map(r => rowToCandidate(r));
       if (keyword) {
         const kw = keyword.toLowerCase();
         results = results.filter(c =>
-          c.candidateId.toLowerCase().includes(kw) ||
+          (c.candidateId || "").toLowerCase().includes(kw) ||
           c.title.toLowerCase().includes(kw) ||
-          c.bullets.some(b => b.toLowerCase().includes(kw))
+          c.bullets.some(b => String(b).toLowerCase().includes(kw))
         );
       }
       return results;
     }
+
+    // ── Team, areas & industries (shared across all users) ────────────────
+    const slugify = (s) => s.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+
+    async function fetchTeamContext(userId) {
+      const [me, areas, industries, mine] = await Promise.all([
+        db.from("team_members").select("id,email,role").eq("id", userId).maybeSingle(),
+        db.from("areas").select("id,label").order("label"),
+        db.from("industries").select("id,label").order("label"),
+        db.from("recruiter_areas").select("area_id").eq("user_id", userId),
+      ]);
+      for (const r of [me, areas, industries, mine]) if (r.error) throw r.error;
+      return {
+        role:       me.data?.role || "recruiter",
+        areas:      areas.data || [],
+        industries: industries.data || [],
+        myAreaIds:  (mine.data || []).map(r => r.area_id),
+      };
+    }
+
+    async function addLookup(table, label) {
+      const id = slugify(label);
+      if (!id) throw new Error("Please enter a name.");
+      const { error } = await db.from(table).insert({ id, label: label.trim() });
+      if (error?.code === "23505") throw new Error(`"${label.trim()}" already exists.`);
+      if (error) throw error;
+      return { id, label: label.trim() };
+    }
+
+    async function removeLookup(table, id) {
+      const { error } = await db.from(table).delete().eq("id", id);
+      if (error) throw error;
+    }
+
+    async function fetchTeam() {
+      const [members, assignments] = await Promise.all([
+        db.from("team_members").select("id,email,role,created_at").order("email"),
+        db.from("recruiter_areas").select("user_id,area_id"),
+      ]);
+      if (members.error) throw members.error;
+      if (assignments.error) throw assignments.error;
+      return (members.data || []).map(m => ({
+        ...m,
+        areaIds: (assignments.data || []).filter(a => a.user_id === m.id).map(a => a.area_id),
+      }));
+    }
+
+    async function setMemberRole(userId, role) {
+      const { data, error } = await db.from("team_members").update({ role }).eq("id", userId).select("id");
+      if (error) throw error;
+      if (!data?.length) throw new Error("Only managers can change roles.");
+    }
+
+    async function setAreaAssignment(userId, areaId, assigned) {
+      const { error } = assigned
+        ? await db.from("recruiter_areas").insert({ user_id: userId, area_id: areaId })
+        : await db.from("recruiter_areas").delete().eq("user_id", userId).eq("area_id", areaId);
+      if (error && error.code !== "23505") throw error;
+    }
+
+    const escapeHtml = (v) => String(v ?? "").replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
 
     // ── Shared UI components ───────────────────────────────────────────────
     function Logo({ size = 28 }) {
@@ -190,6 +255,9 @@
     }
 
     // ── AUTH PAGE ──────────────────────────────────────────────────────────
+    // Keep in sync with supabase/migrations/*_restrict_signup_domain.sql (the real check).
+    const ALLOWED_SIGNUP_DOMAINS = ["employbridge.com"];
+    const SIGNUP_DOMAIN_MESSAGE  = "Sign-up is limited to Employbridge email addresses (@employbridge.com).";
     function AuthPage() {
       const [mode,     setMode]     = useState("login");
       const [email,    setEmail]    = useState("");
@@ -203,7 +271,10 @@
         setLoading(true); setError(""); setMessage("");
         try {
           if (mode === "signup") {
-            const { error } = await db.auth.signUp({ email, password });
+            const domain = email.trim().toLowerCase().split("@")[1] || "";
+            if (!ALLOWED_SIGNUP_DOMAINS.includes(domain)) throw new Error(SIGNUP_DOMAIN_MESSAGE);
+            const { error } = await db.auth.signUp({ email: email.trim(), password });
+            if (error && /database error saving new user/i.test(error.message)) throw new Error(SIGNUP_DOMAIN_MESSAGE);
             if (error) throw error;
             setMessage("Account created! Check your email to confirm, then sign in.");
           } else {
@@ -231,7 +302,7 @@
 
             <div style={{ marginBottom: 14 }}>
               <label style={{ display: "block", fontSize: 12, fontWeight: 700, color: EB.gray600, marginBottom: 4, textTransform: "uppercase", letterSpacing: 1 }}>Email</label>
-              <input type="email" value={email} onChange={e => setEmail(e.target.value)} onKeyDown={e => e.key === "Enter" && handleSubmit()} placeholder="you@example.com" style={inp} />
+              <input type="email" value={email} onChange={e => setEmail(e.target.value)} onKeyDown={e => e.key === "Enter" && handleSubmit()} placeholder={mode === "signup" ? "you@employbridge.com" : "you@example.com"} style={inp} />
             </div>
             <div style={{ marginBottom: 20 }}>
               <label style={{ display: "block", fontSize: 12, fontWeight: 700, color: EB.gray600, marginBottom: 4, textTransform: "uppercase", letterSpacing: 1 }}>Password</label>
@@ -268,6 +339,24 @@
       const [saving,    setSaving]    = useState(false);
       const [batch,     setBatch]     = useState(null);
       const fileRef = useRef();
+
+      useEffect(() => {
+        if (!locations.some(l => l.id === location)) setLocation(locations[0]?.id || "");
+      }, [locations]);
+      useEffect(() => {
+        if (!industries.some(i => i.id === industry)) setIndustry(industries[0]?.id || "general");
+      }, [industries]);
+
+      if (locations.length === 0) {
+        return (
+          <div style={{ maxWidth: 820, margin: "0 auto" }}>
+            <h2 style={{ fontFamily: "'Trebuchet MS', sans-serif", color: EB.purple, marginBottom: 4 }}>Add Candidate</h2>
+            <div style={{ background: EB.gray100, borderRadius: 10, padding: 20, color: EB.gray800, fontSize: 14, marginTop: 16 }}>
+              You haven't been assigned to any areas yet. Ask a manager to assign you one. In the meantime you can still search the shared candidate pool and build your hot list.
+            </div>
+          </div>
+        );
+      }
 
       const extractText = async (file) => {
         if (file.name.toLowerCase().endsWith(".docx")) {
@@ -503,7 +592,8 @@
 
     // ── EDIT FORM ──────────────────────────────────────────────────────────
     function EditForm({ candidate, locations, industries, onSave, onCancel }) {
-      const [form, setForm] = useState({ ...candidate });
+      const [form,   setForm]   = useState({ ...candidate });
+      const [saving, setSaving] = useState(false);
       const setBullet    = (i, v) => { const b = [...form.bullets]; b[i] = v; setForm({ ...form, bullets: b }); };
       const removeBullet = (i)    => setForm({ ...form, bullets: form.bullets.filter((_, j) => j !== i) });
 
@@ -517,8 +607,8 @@
               <input value={form.title} onChange={e => setForm({ ...form, title: e.target.value })} style={fieldStyle} />
             </div>
             <div>
-              <label style={{ fontSize: 11, color: EB.gray600, display: "block", marginBottom: 3, textTransform: "uppercase", letterSpacing: 1 }}>Candidate ID <span style={{ color: "#DC2626" }}>*</span></label>
-              <input value={form.candidateId} onChange={e => setForm({ ...form, candidateId: e.target.value, id: e.target.value })} style={{ ...fieldStyle, width: 120 }} />
+              <label style={{ fontSize: 11, color: EB.gray600, display: "block", marginBottom: 3, textTransform: "uppercase", letterSpacing: 1 }}>Candidate ID</label>
+              <input value={form.candidateId} readOnly title="Candidate ID can't be changed" style={{ ...fieldStyle, width: 120, background: EB.gray100, color: EB.gray600 }} />
             </div>
             <div>
               <label style={{ fontSize: 11, color: EB.gray600, display: "block", marginBottom: 3, textTransform: "uppercase", letterSpacing: 1 }}>Pay Rate</label>
@@ -545,7 +635,7 @@
             </div>
           ))}
           <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
-            <Btn onClick={() => onSave(form)} variant="primary">💾 Save Changes</Btn>
+            <Btn onClick={async () => { setSaving(true); try { await onSave(form); } finally { setSaving(false); } }} variant="primary" disabled={saving}>{saving ? "Saving…" : "💾 Save Changes"}</Btn>
             <Btn onClick={onCancel} variant="secondary">Cancel</Btn>
           </div>
         </div>
@@ -553,7 +643,7 @@
     }
 
     // ── EDITOR PAGE ────────────────────────────────────────────────────────
-    function EditorPage({ locations, industries, candidates, session, onRemove, onUpdate }) {
+    function EditorPage({ locations, editableAreas, canEdit, industries, candidates, session, onRemove, onUpdate }) {
       const [filterLoc, setFilterLoc] = useState("all");
       const [filterInd, setFilterInd] = useState("all");
       const [editing,   setEditing]   = useState(null);
@@ -608,8 +698,8 @@
 
           {filtered.map(c =>
             editing?.id === c.id
-              ? <EditForm key={c.id} candidate={editing} locations={locations} industries={industries} onSave={handleUpdate} onCancel={() => setEditing(null)} />
-              : <CandidateCard key={c.id} candidate={c} locations={locations} industries={industries} onEdit={() => setEditing({ ...c })} onRemove={() => handleRemove(c.candidateId)} removing={removing === c.candidateId} />
+              ? <EditForm key={c.id} candidate={editing} locations={editableAreas} industries={industries} onSave={handleUpdate} onCancel={() => setEditing(null)} />
+              : <CandidateCard key={c.id} candidate={c} locations={locations} industries={industries} onEdit={canEdit(c) ? () => setEditing({ ...c }) : null} onRemove={() => handleRemove(c.candidateId)} removing={removing === c.candidateId} />
           )}
         </div>
       );
@@ -734,6 +824,7 @@
 
       const handlePrint = () => {
         const w = window.open("", "_blank");
+        if (!w) { alert("Pop-up blocked. Allow pop-ups for this site to export."); return; }
         w.document.write(buildPrintHTML(filtered, locLabel));
         w.document.close();
         w.focus();
@@ -796,13 +887,14 @@
     function buildPrintHTML(candidates, locLabel) {
       const rows = candidates.map(c => `
         <div class="candidate">
-          <h3>${c.title}${c.candidateId ? ` – #${c.candidateId}` : ""}</h3>
+          <h3>${escapeHtml(c.title)}${c.candidateId ? ` – #${escapeHtml(c.candidateId)}` : ""}</h3>
           <ul>
-            ${c.bullets.map(b => `<li>${b}</li>`).join("")}
-            ${c.payRate || c.shift ? `<li>${[c.shift && `Available for ${c.shift}`, c.payRate && `seeking ${c.payRate}`].filter(Boolean).join(", ")}.</li>` : ""}
+            ${c.bullets.map(b => `<li>${escapeHtml(b)}</li>`).join("")}
+            ${c.payRate || c.shift ? `<li>${escapeHtml([c.shift && `Available for ${c.shift}`, c.payRate && `seeking ${c.payRate}`].filter(Boolean).join(", "))}.</li>` : ""}
           </ul>
         </div>`).join("");
 
+      locLabel = escapeHtml(locLabel);
       return `<!DOCTYPE html>
 <html><head>
   <meta charset="UTF-8">
@@ -830,84 +922,167 @@
     }
 
     // ── SETTINGS PAGE ──────────────────────────────────────────────────────
-    function SettingsPage({ locations, setLocations, industries, setIndustries, session, onSignOut }) {
-      const [newLoc, setNewLoc] = useState("");
-      const [newInd, setNewInd] = useState("");
+    function LookupPanel({ title, hint, items, table, isManager, protectedId, onAdded, onRemoved }) {
+      const [value, setValue] = useState("");
+      const [busy,  setBusy]  = useState(false);
+      const [error, setError] = useState("");
 
-      const addLocation = () => {
-        if (!newLoc.trim()) return;
-        const updated = [...locations, { id: newLoc.toLowerCase().replace(/\s+/g, "-"), label: newLoc.trim() }];
-        setLocations(updated); save("eb_locations", updated); setNewLoc("");
+      const add = async () => {
+        if (!value.trim()) return;
+        setBusy(true); setError("");
+        try { onAdded(await addLookup(table, value)); setValue(""); }
+        catch (e) { setError(e.message || "Failed to add."); }
+        finally { setBusy(false); }
       };
-      const removeLocation = (id) => {
-        const updated = locations.filter(l => l.id !== id);
-        setLocations(updated); save("eb_locations", updated);
-      };
-      const addIndustry = () => {
-        if (!newInd.trim()) return;
-        const updated = [...industries, { id: newInd.toLowerCase().replace(/\s+/g, "-"), label: newInd.trim() }];
-        setIndustries(updated); save("eb_industries", updated); setNewInd("");
-      };
-      const removeIndustry = (id) => {
-        if (id === "general") return;
-        const updated = industries.filter(i => i.id !== id);
-        setIndustries(updated); save("eb_industries", updated);
+      const remove = async (item) => {
+        if (!confirm(`Remove "${item.label}"? Candidates already tagged with it keep the tag.`)) return;
+        setError("");
+        try { await removeLookup(table, item.id); onRemoved(item.id); }
+        catch (e) { setError(e.message || "Failed to remove."); }
       };
 
-      const panelStyle = { background: EB.white, borderRadius: 12, border: `1px solid ${EB.gray200}`, padding: 24, marginBottom: 24 };
       const rowStyle   = { display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: `1px solid ${EB.gray100}` };
-      const addRowStyle = { display: "flex", gap: 10, marginTop: 14 };
       const inputStyle = { flex: 1, border: `2px solid ${EB.gray200}`, borderRadius: 8, padding: "8px 12px", fontFamily: "'Trebuchet MS', sans-serif", fontSize: 14, outline: "none" };
+
+      return (
+        <div style={{ background: EB.white, borderRadius: 12, border: `1px solid ${EB.gray200}`, padding: 24, marginBottom: 24 }}>
+          <h3 style={{ fontFamily: "'Trebuchet MS', sans-serif", color: EB.purple, marginBottom: 8, fontSize: 16 }}>{title}</h3>
+          <p style={{ color: EB.gray600, fontSize: 13, marginBottom: 14 }}>{hint}</p>
+          {items.length === 0 && <div style={{ fontSize: 13, color: EB.gray400 }}>None yet.</div>}
+          {items.map(item => (
+            <div key={item.id} style={rowStyle}>
+              <span style={{ fontFamily: "'Trebuchet MS', sans-serif", color: EB.gray800 }}>{item.label}</span>
+              {isManager && item.id !== protectedId && <Btn onClick={() => remove(item)} variant="danger" style={{ padding: "4px 10px", fontSize: 12 }}>Remove</Btn>}
+              {item.id === protectedId && <span style={{ fontSize: 12, color: EB.gray400 }}>Default</span>}
+            </div>
+          ))}
+          {error && <div style={{ background: "#FEE2E2", color: "#DC2626", borderRadius: 8, padding: 10, marginTop: 12, fontSize: 13 }}>{error}</div>}
+          {isManager && (
+            <div style={{ display: "flex", gap: 10, marginTop: 14 }}>
+              <input value={value} onChange={e => setValue(e.target.value)} onKeyDown={e => e.key === "Enter" && add()} placeholder={`New ${title.toLowerCase().replace(/s$/, "")} name…`} style={inputStyle} />
+              <Btn onClick={add} variant="primary" disabled={busy}>{busy ? "Adding…" : "+ Add"}</Btn>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    function SettingsPage({ areas, myAreas, industries, isManager, session, onSignOut, onAreasChange, onIndustriesChange }) {
+      const panelStyle = { background: EB.white, borderRadius: 12, border: `1px solid ${EB.gray200}`, padding: 24, marginBottom: 24 };
 
       return (
         <div style={{ maxWidth: 700, margin: "0 auto" }}>
           <h2 style={{ fontFamily: "'Trebuchet MS', sans-serif", color: EB.purple, marginBottom: 4 }}>Settings</h2>
-          <p style={{ color: EB.gray600, fontSize: 14, marginBottom: 28 }}>Manage your account, markets, and industries.</p>
+          <p style={{ color: EB.gray600, fontSize: 14, marginBottom: 28 }}>
+            {isManager ? "Manage your account and your team's areas and industries. Changes apply to everyone." : "Your account and assigned areas."}
+          </p>
 
-          {/* Account */}
           <div style={panelStyle}>
             <h3 style={{ fontFamily: "'Trebuchet MS', sans-serif", color: EB.purple, marginBottom: 14, fontSize: 16 }}>Account</h3>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
               <div>
                 <div style={{ fontSize: 14, color: EB.gray800, fontWeight: 700 }}>{session.user.email}</div>
-                <div style={{ fontSize: 12, color: EB.gray600, marginTop: 2 }}>Signed in</div>
+                <div style={{ fontSize: 12, color: EB.gray600, marginTop: 2 }}>{isManager ? "Manager" : "Recruiter"}</div>
               </div>
               <Btn onClick={onSignOut} variant="danger">Sign Out</Btn>
             </div>
           </div>
 
-          {/* Locations */}
-          <div style={panelStyle}>
-            <h3 style={{ fontFamily: "'Trebuchet MS', sans-serif", color: EB.purple, marginBottom: 16, fontSize: 16 }}>Markets / Locations</h3>
-            {locations.map(l => (
-              <div key={l.id} style={rowStyle}>
-                <span style={{ fontFamily: "'Trebuchet MS', sans-serif", color: EB.gray800 }}>{l.label}</span>
-                <Btn onClick={() => removeLocation(l.id)} variant="danger" style={{ padding: "4px 10px", fontSize: 12 }}>Remove</Btn>
-              </div>
-            ))}
-            <div style={addRowStyle}>
-              <input value={newLoc} onChange={e => setNewLoc(e.target.value)} onKeyDown={e => e.key === "Enter" && addLocation()} placeholder="New location name…" style={inputStyle} />
-              <Btn onClick={addLocation} variant="primary">+ Add</Btn>
+          {!isManager && (
+            <div style={panelStyle}>
+              <h3 style={{ fontFamily: "'Trebuchet MS', sans-serif", color: EB.purple, marginBottom: 8, fontSize: 16 }}>My Areas</h3>
+              <p style={{ color: EB.gray600, fontSize: 13, marginBottom: 14 }}>You can add and edit candidates in these areas. A manager assigns areas.</p>
+              {myAreas.length === 0
+                ? <div style={{ fontSize: 13, color: EB.gray400 }}>No areas assigned yet.</div>
+                : <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>{myAreas.map(a => <span key={a.id} style={{ background: "#EDE9FE", color: EB.purple, borderRadius: 6, padding: "4px 10px", fontSize: 13 }}>{a.label}</span>)}</div>}
             </div>
-          </div>
+          )}
 
-          {/* Industries */}
-          <div style={panelStyle}>
-            <h3 style={{ fontFamily: "'Trebuchet MS', sans-serif", color: EB.purple, marginBottom: 8, fontSize: 16 }}>Industries</h3>
-            <p style={{ color: EB.gray600, fontSize: 13, marginBottom: 14 }}>Adding industries enables industry-based filtering on hot lists.</p>
-            {industries.map(ind => (
-              <div key={ind.id} style={rowStyle}>
-                <span style={{ fontFamily: "'Trebuchet MS', sans-serif", color: EB.gray800 }}>{ind.label}</span>
-                {ind.id !== "general"
-                  ? <Btn onClick={() => removeIndustry(ind.id)} variant="danger" style={{ padding: "4px 10px", fontSize: 12 }}>Remove</Btn>
-                  : <span style={{ fontSize: 12, color: EB.gray400 }}>Default</span>}
+          <LookupPanel
+            title="Areas" table="areas" items={areas} isManager={isManager}
+            hint={isManager ? "Markets your team recruits for. Assign them to recruiters on the Team tab." : "All markets on the team. Only managers can add or remove areas."}
+            onAdded={a => onAreasChange(prev => [...prev, a].sort((x, y) => x.label.localeCompare(y.label)))}
+            onRemoved={id => onAreasChange(prev => prev.filter(a => a.id !== id))}
+          />
+          <LookupPanel
+            title="Industries" table="industries" items={industries} isManager={isManager} protectedId="general"
+            hint="Industries enable industry-based filtering on hot lists."
+            onAdded={i => onIndustriesChange(prev => [...prev, i].sort((x, y) => x.label.localeCompare(y.label)))}
+            onRemoved={id => onIndustriesChange(prev => prev.filter(i => i.id !== id))}
+          />
+        </div>
+      );
+    }
+
+    // ── TEAM PAGE (managers only) ──────────────────────────────────────────
+    function TeamPage({ areas, session }) {
+      const [members, setMembers] = useState(null);
+      const [error,   setError]   = useState("");
+      const [busy,    setBusy]    = useState(null);
+
+      useEffect(() => {
+        fetchTeam().then(setMembers).catch(e => setError(e.message || "Failed to load team."));
+      }, []);
+
+      const toggleArea = async (m, areaId) => {
+        const assigned = !m.areaIds.includes(areaId);
+        setBusy(`${m.id}:${areaId}`); setError("");
+        try {
+          await setAreaAssignment(m.id, areaId, assigned);
+          setMembers(prev => prev.map(x => x.id !== m.id ? x : { ...x, areaIds: assigned ? [...x.areaIds, areaId] : x.areaIds.filter(a => a !== areaId) }));
+        } catch (e) { setError(e.message || "Failed to update assignment."); }
+        finally { setBusy(null); }
+      };
+
+      const changeRole = async (m, role) => {
+        setBusy(`${m.id}:role`); setError("");
+        try {
+          await setMemberRole(m.id, role);
+          setMembers(prev => prev.map(x => x.id === m.id ? { ...x, role } : x));
+        } catch (e) { setError(e.message || "Failed to change role."); }
+        finally { setBusy(null); }
+      };
+
+      return (
+        <div style={{ maxWidth: 900, margin: "0 auto" }}>
+          <h2 style={{ fontFamily: "'Trebuchet MS', sans-serif", color: EB.purple, marginBottom: 4 }}>Team</h2>
+          <p style={{ color: EB.gray600, fontSize: 14, marginBottom: 24 }}>
+            Assign areas to recruiters. Recruiters can add and edit candidates only in their assigned areas; everyone can search the whole shared pool. Managers have access to every area.
+          </p>
+
+          {error && <div style={{ background: "#FEE2E2", color: "#DC2626", borderRadius: 8, padding: 12, marginBottom: 16, fontSize: 14 }}>⚠️ {error}</div>}
+          {members === null && !error && <div style={{ color: EB.purple, fontSize: 14 }}>Loading team…</div>}
+          {areas.length === 0 && <div style={{ color: EB.gray600, fontSize: 14, marginBottom: 16 }}>No areas yet. Add some in Settings.</div>}
+
+          {members && members.map(m => {
+            const isSelf = m.id === session.user.id;
+            return (
+              <div key={m.id} style={{ background: EB.white, borderRadius: 12, border: `1px solid ${EB.gray200}`, padding: 18, marginBottom: 12 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10, marginBottom: m.role === "manager" ? 0 : 12 }}>
+                  <div style={{ fontWeight: 700, color: EB.gray800, fontSize: 14 }}>{m.email}{isSelf && <span style={{ color: EB.gray400, fontWeight: 400 }}> (you)</span>}</div>
+                  {isSelf
+                    ? <span style={{ fontSize: 12, color: EB.gray600 }}>Manager</span>
+                    : <Select value={m.role} onChange={role => changeRole(m, role)} options={[{ id: "recruiter", label: "Recruiter" }, { id: "manager", label: "Manager" }]} style={{ padding: "4px 8px", fontSize: 13, opacity: busy === `${m.id}:role` ? 0.5 : 1 }} />}
+                </div>
+                {m.role === "manager"
+                  ? <div style={{ fontSize: 12, color: EB.gray400, marginTop: 6 }}>All areas</div>
+                  : (
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      {areas.map(a => {
+                        const on = m.areaIds.includes(a.id);
+                        const pending = busy === `${m.id}:${a.id}`;
+                        return (
+                          <button key={a.id} onClick={() => !pending && toggleArea(m, a.id)} aria-pressed={on}
+                            style={{ border: `1.5px solid ${on ? EB.purple : EB.gray200}`, background: on ? "#EDE9FE" : EB.white, color: on ? EB.purple : EB.gray600, borderRadius: 999, padding: "5px 12px", fontSize: 13, fontFamily: "'Trebuchet MS', sans-serif", fontWeight: on ? 700 : 400, cursor: pending ? "wait" : "pointer", opacity: pending ? 0.5 : 1 }}>
+                            {on ? "✓ " : ""}{a.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
               </div>
-            ))}
-            <div style={addRowStyle}>
-              <input value={newInd} onChange={e => setNewInd(e.target.value)} onKeyDown={e => e.key === "Enter" && addIndustry()} placeholder="New industry name…" style={inputStyle} />
-              <Btn onClick={addIndustry} variant="primary">+ Add</Btn>
-            </div>
-          </div>
+            );
+          })}
         </div>
       );
     }
@@ -917,10 +1092,13 @@
       const [session,     setSession]     = useState(null);
       const [authLoading, setAuthLoading] = useState(true);
       const [tab,         setTab]         = useState("add");
-      const [locations,   setLocations]   = useState(() => load("eb_locations",  DEFAULT_LOCATIONS));
-      const [industries,  setIndustries]  = useState(() => load("eb_industries", DEFAULT_INDUSTRIES));
+      const [areas,       setAreas]       = useState([]);
+      const [industries,  setIndustries]  = useState([]);
+      const [role,        setRole]        = useState("recruiter");
+      const [myAreaIds,   setMyAreaIds]   = useState([]);
       const [candidates,  setCandidates]  = useState([]);
       const [listLoading, setListLoading] = useState(false);
+      const [loadError,   setLoadError]   = useState("");
 
       // Auth listener
       useEffect(() => {
@@ -930,18 +1108,21 @@
         });
         const { data: { subscription } } = db.auth.onAuthStateChange((_event, session) => {
           setSession(session);
-          if (!session) setCandidates([]);
+          if (!session) { setCandidates([]); setRole("recruiter"); setMyAreaIds([]); setAreas([]); setIndustries([]); }
         });
         return () => subscription.unsubscribe();
       }, []);
 
-      // Load hot list when signed in
+      // Load team context + hot list when signed in
       useEffect(() => {
         if (!session) return;
-        setListLoading(true);
-        fetchHotList(session.user.id)
-          .then(setCandidates)
-          .catch(e => console.error("Failed to load hot list:", e))
+        setListLoading(true); setLoadError("");
+        Promise.all([fetchTeamContext(session.user.id), fetchHotList(session.user.id)])
+          .then(([ctx, list]) => {
+            setRole(ctx.role); setAreas(ctx.areas); setIndustries(ctx.industries); setMyAreaIds(ctx.myAreaIds);
+            setCandidates(list);
+          })
+          .catch(e => { console.error("Failed to load:", e); setLoadError(e.message || "Failed to load your data."); })
           .finally(() => setListLoading(false));
       }, [session?.user?.id]);
 
@@ -963,6 +1144,11 @@
 
       const handleSignOut = () => db.auth.signOut();
 
+      const isManager = role === "manager";
+      const myAreas   = isManager ? areas : areas.filter(a => myAreaIds.includes(a.id));
+      const canEdit   = (c) => isManager || myAreaIds.includes(c.location);
+      const activeTab = tab === "team" && !isManager ? "add" : tab;
+
       if (authLoading) {
         return (
           <div style={{ minHeight: "100vh", background: EB.gray50, display: "flex", alignItems: "center", justifyContent: "center" }}>
@@ -978,6 +1164,7 @@
         { id: "editor",   label: "My Hot List",   icon: "⭐" },
         { id: "search",   label: "Search",         icon: "🔍" },
         { id: "export",   label: "Export",          icon: "📄" },
+        ...(isManager ? [{ id: "team", label: "Team", icon: "👥" }] : []),
         { id: "settings", label: "Settings",        icon: "⚙️" },
       ];
 
@@ -990,7 +1177,7 @@
                 <span style={{ color: "rgba(255,255,255,0.7)", fontSize: 13 }}>{session.user.email}</span>
               </div>
               <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-                {tabs.map(t => <NavTab key={t.id} label={t.label} active={tab === t.id} onClick={() => setTab(t.id)} icon={t.icon} />)}
+                {tabs.map(t => <NavTab key={t.id} label={t.label} active={activeTab === t.id} onClick={() => setTab(t.id)} icon={t.icon} />)}
               </div>
             </div>
           </div>
@@ -998,13 +1185,22 @@
           <div style={{ maxWidth: 960, margin: "0 auto", padding: "32px 24px" }}>
             {listLoading ? (
               <div style={{ textAlign: "center", padding: "40px 0", color: EB.purple, fontSize: 14 }}>Loading your hot list…</div>
+            ) : loadError ? (
+              <div style={{ background: "#FEE2E2", color: "#DC2626", borderRadius: 8, padding: 16, fontSize: 14 }}>
+                ⚠️ Couldn't load your data: {loadError}
+                <div style={{ marginTop: 10, display: "flex", gap: 8 }}>
+                  <Btn onClick={() => window.location.reload()} variant="secondary">Retry</Btn>
+                  <Btn onClick={handleSignOut} variant="danger">Sign Out</Btn>
+                </div>
+              </div>
             ) : (
               <>
-                {tab === "add"      && <AddCandidatePage locations={locations} industries={industries} session={session} onAdd={handleAdd} />}
-                {tab === "editor"   && <EditorPage locations={locations} industries={industries} candidates={candidates} session={session} onRemove={handleRemove} onUpdate={handleUpdate} />}
-                {tab === "search"   && <SearchPage locations={locations} industries={industries} candidates={candidates} session={session} onAddToList={handleAdd} />}
-                {tab === "export"   && <ExportPage locations={locations} industries={industries} candidates={candidates} />}
-                {tab === "settings" && <SettingsPage locations={locations} setLocations={setLocations} industries={industries} setIndustries={setIndustries} session={session} onSignOut={handleSignOut} />}
+                {activeTab === "add"      && <AddCandidatePage locations={myAreas} industries={industries} session={session} onAdd={handleAdd} />}
+                {activeTab === "editor"   && <EditorPage locations={areas} editableAreas={myAreas} canEdit={canEdit} industries={industries} candidates={candidates} session={session} onRemove={handleRemove} onUpdate={handleUpdate} />}
+                {activeTab === "search"   && <SearchPage locations={areas} industries={industries} candidates={candidates} session={session} onAddToList={handleAdd} />}
+                {activeTab === "export"   && <ExportPage locations={areas} industries={industries} candidates={candidates} />}
+                {activeTab === "team"     && isManager && <TeamPage areas={areas} session={session} />}
+                {activeTab === "settings" && <SettingsPage areas={areas} myAreas={myAreas} industries={industries} isManager={isManager} session={session} onSignOut={handleSignOut} onAreasChange={setAreas} onIndustriesChange={setIndustries} />}
               </>
             )}
           </div>
